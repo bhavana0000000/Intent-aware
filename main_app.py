@@ -9,6 +9,7 @@ import networkx as nx
 import json
 import streamlit.components.v1 as components
 import time
+from openai import OpenAI
 
 # Add project root to path
 project_root = Path(__file__).parent
@@ -350,17 +351,23 @@ def get_active_api_key() -> str:
 
 
 def render_api_key_sidebar():
-    """Render the sidebar field that lets the user paste their own key.
-    Stored only in st.session_state for this session — never written to disk."""
-    with st.sidebar:
-        st.markdown("### 🔑 OpenRouter API Key")
+    """Render the API key input directly on the main page (NOT the Streamlit
+    sidebar). The app's CSS hides the header bar (`header {visibility: hidden;}`),
+    and in Streamlit the sidebar's expand/collapse arrow lives inside that header --
+    so with it hidden, the sidebar becomes unreachable. Putting this on the main
+    canvas instead means it's always visible regardless of that CSS.
+    Stored only in st.session_state for this session -- never written to disk."""
+    active_key_now = get_active_api_key()
+
+    with st.expander("🔑 OpenRouter API Key", expanded=not active_key_now):
         entered_key = st.text_input(
             "Paste your key:",
             value=st.session_state.app.get('user_api_key', ''),
             type="password",
             placeholder="sk-or-v1-...",
             help="Get a free key at https://openrouter.ai/keys. "
-                 "Stored only in this browser session, never saved to the server."
+                 "Stored only in this browser session, never saved to the server.",
+            key="api_key_input_main"
         )
         st.session_state.app['user_api_key'] = entered_key
 
@@ -370,7 +377,44 @@ def render_api_key_sidebar():
             st.success(f"✅ Key active ({masked})")
         else:
             st.warning("⚠️ No API key set. AI Assistant replies will be disabled until you add one.")
-        st.divider()
+    st.divider()
+
+
+# ============================================================
+# NEW: bypass OpenRouterExplainer for the request path, since its
+# __init__ reads Settings.OPENROUTER_API_KEY at construction time and
+# has no api_key parameter. Building the OpenAI client here instead
+# means each call uses whichever key is active *for this request*
+# (sidebar key first, Settings/env as fallback) without mutating the
+# shared Settings class -- important once more than one person might
+# use the app at the same time on the same server process.
+# ============================================================
+def call_openrouter(prompt: str, system: str, temperature: float = None, max_tokens: int = None) -> str:
+    """Call OpenRouter directly with the active session key."""
+    api_key = get_active_api_key()
+    if not api_key:
+        return "Error: no OpenRouter API key set. Add one in the sidebar."
+
+    try:
+        base_url = getattr(Settings, 'OPENROUTER_BASE_URL', 'https://openrouter.ai/api/v1')
+        model = getattr(Settings, 'OPENROUTER_MODEL', 'meta-llama/llama-3.1-70b-instruct:free')
+        temp = temperature if temperature is not None else getattr(Settings, 'TEMPERATURE', 0.3)
+        max_tok = max_tokens if max_tokens is not None else getattr(Settings, 'MAX_TOKENS', 2000)
+
+        client = OpenAI(api_key=api_key, base_url=base_url)
+        response = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt}
+            ],
+            temperature=temp,
+            max_tokens=max_tok
+        )
+        return response.choices[0].message.content
+    except Exception as e:
+        import traceback
+        return f"Error getting explanation: {str(e)}\n\nDetails:\n{traceback.format_exc()}"
 
 
 class FixedGraphRenderer:
@@ -744,8 +788,9 @@ def main():
         st.error("❌ Some imports failed. Please check your files.")
         return
 
-    # NEW: always render the sidebar key input — no hard stop if a key
-    # isn't preconfigured. The app runs fully; only AI replies need a key.
+    # NEW: always render the API key input at the top of the main page --
+    # no hard stop if a key isn't preconfigured. The app runs fully; only
+    # AI replies need a key.
     render_api_key_sidebar()
     
     # Check for node clicks via URL parameters
@@ -1255,17 +1300,6 @@ def generate_ai_response(action: str, prompt: str, custom_context: str = ""):
         return
 
     try:
-        # Make the key available however OpenRouterExplainer expects to read it:
-        # 1) set it in the environment so a Settings/env-based reader picks it up
-        # 2) also try passing it directly as a constructor kwarg, with a safe fallback
-        os.environ['OPENROUTER_API_KEY'] = api_key
-        try:
-            explainer = OpenRouterExplainer(api_key=api_key)
-        except TypeError:
-            # Explainer's __init__ doesn't accept api_key -- it will read from
-            # Settings/env instead, which we've already set above.
-            explainer = OpenRouterExplainer()
-        
         # Build context based on selection
         context_text = ""
         context_type = st.session_state.app['ai_context']
@@ -1305,7 +1339,10 @@ def generate_ai_response(action: str, prompt: str, custom_context: str = ""):
         """
         
         with st.spinner("🤖 AI is analyzing..."):
-            response = explainer.explain_code(full_prompt, "", "")
+            response = call_openrouter(
+                prompt=full_prompt,
+                system="You are a senior software engineer explaining code."
+            )
             
             # Add to history
             st.session_state.app['ai_history'].append({
