@@ -1,6 +1,8 @@
 streamlit
 networkx
 pyvis
+openai
+gitpython
+python-magic
+sentence-transformers
 python-dotenv
-requests
-GitPython
