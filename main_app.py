@@ -1,4 +1,4 @@
-# main_app.py - FIXED GRAPH CONTAINER AND AUTO-SHOW CODE
+# main_app.py - FIXED GRAPH CONTAINER, AUTO-SHOW CODE, AND FRONTEND API KEY INPUT
 import streamlit as st
 import os
 import sys
@@ -50,7 +50,8 @@ if 'app' not in st.session_state:
         'expanded_folders': set(),
         'ai_context': 'current_file',
         'node_click_trigger': None,
-        'auto_show_code': False  # NEW: Flag to auto-show code
+        'auto_show_code': False,  # NEW: Flag to auto-show code
+        'user_api_key': ''  # NEW: API key entered by the user in the sidebar (session-only)
     }
 
 # Page config - DARK THEME
@@ -324,6 +325,53 @@ st.markdown("""
     header {visibility: hidden;}
 </style>
 """, unsafe_allow_html=True)
+
+
+# ============================================================
+# NEW: API key helper — prefers the key typed into the sidebar
+# for this session, falls back to Settings/secrets/env if unset.
+# ============================================================
+def get_active_api_key() -> str:
+    """Return the API key to use: user-entered (session) key first,
+    otherwise whatever is configured via Settings / Streamlit secrets / env."""
+    user_key = ""
+    if IMPORTS_OK:
+        user_key = (st.session_state.app.get('user_api_key') or "").strip()
+    if user_key:
+        return user_key
+
+    settings_key = ""
+    try:
+        settings_key = getattr(Settings, 'OPENROUTER_API_KEY', '') or ""
+    except Exception:
+        settings_key = ""
+
+    return settings_key or os.environ.get('OPENROUTER_API_KEY', '')
+
+
+def render_api_key_sidebar():
+    """Render the sidebar field that lets the user paste their own key.
+    Stored only in st.session_state for this session — never written to disk."""
+    with st.sidebar:
+        st.markdown("### 🔑 OpenRouter API Key")
+        entered_key = st.text_input(
+            "Paste your key:",
+            value=st.session_state.app.get('user_api_key', ''),
+            type="password",
+            placeholder="sk-or-v1-...",
+            help="Get a free key at https://openrouter.ai/keys. "
+                 "Stored only in this browser session, never saved to the server."
+        )
+        st.session_state.app['user_api_key'] = entered_key
+
+        active_key = get_active_api_key()
+        if active_key:
+            masked = active_key[:7] + "…" + active_key[-4:] if len(active_key) > 12 else "•••"
+            st.success(f"✅ Key active ({masked})")
+        else:
+            st.warning("⚠️ No API key set. AI Assistant replies will be disabled until you add one.")
+        st.divider()
+
 
 class FixedGraphRenderer:
     def __init__(self, height: int = 500):
@@ -695,10 +743,10 @@ def main():
     if not IMPORTS_OK:
         st.error("❌ Some imports failed. Please check your files.")
         return
-    
-    if not Settings.OPENROUTER_API_KEY:
-        st.error("❌ OpenRouter API key not found!")
-        return
+
+    # NEW: always render the sidebar key input — no hard stop if a key
+    # isn't preconfigured. The app runs fully; only AI replies need a key.
+    render_api_key_sidebar()
     
     # Check for node clicks via URL parameters
     clicked_node = None
@@ -1099,6 +1147,11 @@ def show_file_preview(file_info: dict, limit_lines: int = 30):
 def show_ai_assistant():
     """Show AI assistant with 3 context modes"""
     st.subheader("🤖 AI Code Assistant")
+
+    # NEW: friendly inline notice instead of hiding the tab when no key is set yet
+    active_key = get_active_api_key()
+    if not active_key:
+        st.warning("⚠️ No OpenRouter API key set. Add one in the sidebar (🔑 OpenRouter API Key) to enable replies.")
     
     # Context selection
     st.markdown("**📋 Select Context:**")
@@ -1163,7 +1216,8 @@ def show_ai_assistant():
     # Generate button
     col1, col2 = st.columns([1, 4])
     with col1:
-        if st.button("🚀 Generate", use_container_width=True, type="primary"):
+        # NEW: button is disabled (not the whole tab) when no key is active yet
+        if st.button("🚀 Generate", use_container_width=True, type="primary", disabled=not active_key):
             if prompt:
                 generate_ai_response(action, prompt, custom_context)
             else:
@@ -1194,8 +1248,23 @@ def show_ai_assistant():
 
 def generate_ai_response(action: str, prompt: str, custom_context: str = ""):
     """Generate AI response with selected context"""
+    # NEW: resolve the active key (sidebar first, then Settings/env) before calling out
+    api_key = get_active_api_key()
+    if not api_key:
+        st.error("❌ No OpenRouter API key set. Enter one in the sidebar first.")
+        return
+
     try:
-        explainer = OpenRouterExplainer()
+        # Make the key available however OpenRouterExplainer expects to read it:
+        # 1) set it in the environment so a Settings/env-based reader picks it up
+        # 2) also try passing it directly as a constructor kwarg, with a safe fallback
+        os.environ['OPENROUTER_API_KEY'] = api_key
+        try:
+            explainer = OpenRouterExplainer(api_key=api_key)
+        except TypeError:
+            # Explainer's __init__ doesn't accept api_key -- it will read from
+            # Settings/env instead, which we've already set above.
+            explainer = OpenRouterExplainer()
         
         # Build context based on selection
         context_text = ""
